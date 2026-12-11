@@ -656,6 +656,121 @@ options:
   --verbose             Enable verbose DEBUG logging to stdout.
 ```
 
+## 🛠️ Command-Line Flags Reference
+
+All flags are optional. Running `python3 wake_browser.py` (or `python wake_browser.py` on Windows) with no arguments uses production-safe defaults suitable for unattended MDM deployments.
+
+| Flag | Type | Default | Description |
+| :--- | :--- | :--- | :--- |
+| `--wait-seconds <INT>` | Integer | `45` | Seconds to keep Chrome running for CEC enrollment (`DMToken`), cloud policy fetch, and telemetry upload. |
+| `--shutdown-grace-seconds <INT>` | Integer | `10` | Seconds to wait for the spawned Chrome process tree to exit gracefully before force-killing it. |
+| `--profile-name <NAME>` | String | `CECProfile` | Profile subdirectory name passed to Chrome's `--profile-directory` inside the isolated temporary user-data directory. |
+| `--headless` | Boolean flag | `False` | Passes `--headless=new` to Chrome so no visible browser window is rendered (auto-enabled on GUI-less Linux). |
+| `--skip-signature-check` | Boolean flag | `False` | Skips OS binary digital signature verification on the Chrome executable (Windows Authenticode / macOS `codesign`). |
+| `--dry-run` | Boolean flag | `False` | Executes all pre-flight checks without creating a temporary profile or launching Chrome. |
+| `--log-file <PATH>` | String (path) | `./wake_browser.log` *(fallback: OS temp dir)* | File path for detailed `DEBUG` execution logs. |
+| `--verbose` | Boolean flag | `False` | Lowers console (`stdout`) output from `INFO` to `DEBUG` for detailed troubleshooting. |
+
+---
+
+### `--wait-seconds <INT>`
+* **Default:** `45`
+
+Specifies how long (in seconds) the temporary Chrome instance remains running before shutdown begins. During this window, the script polls once per second to:
+
+1. **Monitor process health:** If Chrome crashes or exits before `--wait-seconds` elapses, the script logs an error and returns exit code `4` (Launch Failure).
+2. **Detect first-time enrollment (`DMToken`):** If no machine-level `DMToken` existed prior to launch, the script checks OS enrollment locations (`HKLM\SOFTWARE\Google\Enrollment` / `HKLM\SOFTWARE\Google\Chrome\Enrollment` on Windows; `/Library/Application Support/Google/CloudManagement` on macOS; `/etc/opt/chrome/policies/enrollment/` on Linux) and logs a confirmation as soon as the `DMToken` is created. **By design, the script continues waiting for the full `--wait-seconds` duration** so initial cloud policy downloads and telemetry uploads finish cleanly.
+
+> **Tuning tip:** `45` seconds is sufficient on most corporate networks (enrollment typically completes in 5–15 seconds). Increase to `60`–`90` seconds on newly imaged workstations with high CPU load, proxy authentication delays, or slow network links.
+
+---
+
+### `--shutdown-grace-seconds <INT>`
+* **Default:** `10`
+
+Controls how long cleanup waits for the **spawned Chrome process tree** to close gracefully before forcibly terminating it. Termination is strictly scoped to the process tree spawned by the script and never affects Chrome instances belonging to other users or sessions:
+
+* **Windows:** Runs `taskkill.exe /PID <pid> /T` and waits up to `max(1, grace_seconds // 2)` seconds (`5` seconds with the default `10`) before escalating to `taskkill.exe /PID <pid> /T /F`, followed by a final process wait.
+* **macOS / Linux:** Sends `SIGTERM` to the dedicated process group (`os.killpg`), waits up to `max(1, grace_seconds)` seconds, and escalates to `SIGKILL` if Chrome is still running.
+
+After termination, the script pauses `2` seconds and retries temporary profile cleanup up to `5` times (`2` seconds apart) to handle transient file locks from endpoint security or AV scanners.
+
+---
+
+### `--profile-name <NAME>`
+* **Default:** `CECProfile`
+
+Sets the profile directory name passed to Chrome via `--profile-directory=<NAME>` inside a newly created, `0700`-permissioned temporary user-data directory (`--user-data-dir=<TempDir>/cec_wake_profile_<random>`).
+
+* Ensures complete isolation from any real user's Chrome profile (`%LOCALAPPDATA%\Google\Chrome\User Data`, `~/Library/Application Support/Google/Chrome`, or `~/.config/google-chrome`).
+* The entire parent temporary directory (including this profile folder) is automatically deleted in a guaranteed `finally` block once Chrome exits.
+* Generally left at its default unless customized for EDR/SIEM command-line auditing conventions.
+
+---
+
+### `--headless`
+* **Default:** `False` *(auto-enabled on Linux when neither `DISPLAY` nor `WAYLAND_DISPLAY` is set)*
+
+When specified, passes `--headless=new` to Chrome so the browser starts without rendering a visible desktop window.
+
+* **Unattended MDM runs (`SYSTEM` on Windows):** Processes running as `NT AUTHORITY\SYSTEM` execute in Windows Session 0, which has no interactive desktop visible to signed-in users. Leaving `--headless` disabled is already invisible to end users and uses Chrome's standard launch path.
+* **Interactive / user-context runs:** Pass `--headless` to avoid flashing a blank Chrome window on screen.
+* `--headless=new` runs Chrome's full modern headless engine, though piloting extension and telemetry reporting with `--headless` is recommended before enabling it fleet-wide.
+
+---
+
+### `--skip-signature-check`
+* **Default:** `False`
+
+Bypasses OS binary digital signature verification on the Chrome executable before launch:
+
+* **Windows:** Normally verifies `chrome.exe` via `Get-AuthenticodeSignature` (requiring `Status == Valid` and `SignerCertificate.Subject` matching `Google`).
+* **macOS:** Normally verifies `/Applications/Google Chrome.app` via `/usr/bin/codesign --verify --strict`.
+* **Linux:** Not applicable to digital signature verification; Linux verifies `root` (`uid=0`) file ownership under `/opt/` or `/usr/`, which remains enforced regardless of this flag.
+
+If signature verification fails, the script aborts without launching Chrome and returns exit code `2`.
+
+> **Security note:** Keep this disabled (default) in production—especially when running as `SYSTEM` or `root`. Even when `--skip-signature-check` is set, the script still enforces system-level install directories and rejects user-folder installs or symlinks/junctions into user space (`%LOCALAPPDATA%`, `C:\Users`, `~/Applications`). Only use temporarily for troubleshooting or strictly air-gapped Windows hosts where offline certificate chain/CRL checks cause false Authenticode failures.
+
+---
+
+### `--dry-run`
+* **Default:** `False`
+
+Executes all pre-flight checks and exits without creating a temporary profile or launching Chrome:
+
+1. **System Chrome verification:** Locates system-installed Chrome, rejects user-profile installs/junctions, and runs binary signature/ownership checks (exits `2` on failure).
+2. **Enrollment token audit:** Inspects standard machine policy locations (`HKLM` 64-bit/32-bit registry on Windows; `/Library/Managed Preferences`, `/Library/Preferences`, or `/Library/Google/Chrome` on macOS; `/etc/opt/chrome/policies/` on Linux) for `CloudManagementEnrollmentToken`. Logs a masked token if found, or logs a `WARNING` flag if absent (does not fail on a missing token).
+3. **Existing `DMToken` check:** Checks whether a machine-level `DMToken` is already present (logged at `DEBUG` level).
+4. **Same-user process check:** Inspects running Chrome processes using exact Windows SID or numeric POSIX UID (exits `0` if already running under the same user; exits `3` if process inspection fails).
+
+Returns exit code `0` when all pre-flight checks pass. Recommended for pilot validation and fleet readiness checks prior to deployment.
+
+---
+
+### `--log-file <PATH>`
+* **Default:** `./wake_browser.log` *(automatically falls back to `<SystemTemp>/wake_browser.log` if the target path is not writable)*
+
+Sets the destination file path for structured execution logs.
+
+* Always records full **`DEBUG`-level** logs (including timestamp, logger name, level, and message), regardless of whether `--verbose` is enabled.
+* When executed by an MDM agent from a read-only working directory (such as `C:\Windows\System32` or `/`), automatically falls back to the OS temporary directory using the same filename (`C:\Windows\Temp\wake_browser.log`, `/tmp/wake_browser.log`, or `$TMPDIR/wake_browser.log`).
+* **MDM tip:** Specify a standardized administrative log path for easier collection—for example:
+  * **Windows (Intune):** `--log-file "C:\ProgramData\Microsoft\IntuneManagementExtension\Logs\wake_browser.log"`
+  * **macOS (Jamf/MDM):** `--log-file /Library/Logs/wake_browser.log`
+  * **Linux:** `--log-file /var/log/wake_browser.log`
+
+---
+
+### `--verbose`
+* **Default:** `False`
+
+Lowers console (`stdout`) log verbosity from `INFO` to `DEBUG`.
+
+* When omitted, `stdout` prints `INFO`, `WARNING`, and `ERROR` entries (while the log file continues recording full `DEBUG` details).
+* When enabled, `stdout` also prints `DEBUG` diagnostics: resolved log file path, binary signature verification confirmation, exact current Windows SID / POSIX UID and matching Chrome PIDs, pre-launch `DMToken` state, the full Chrome command line and flags, shutdown escalation steps, and temp-folder cleanup retries.
+
+
 ### 1. Standard Run (MDM / Unattended Wake)
 Launches system Chrome in an isolated temporary profile, waits 45 seconds for CEC enrollment and telemetry reporting, terminates the spawned browser tree, and deletes the temporary profile:
 
